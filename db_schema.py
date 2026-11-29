@@ -79,7 +79,8 @@ DRAFT_LINKS_COLUMNS_SQL = """(
     parent_title        TEXT,
     is_mobile           INTEGER DEFAULT 0,
     first_url           TEXT,
-    second_url          TEXT
+    second_url          TEXT,
+    picker_status       TEXT           -- ★ 草稿同样记录来源拾取状态（focus 模式回写用）
 )"""
 
 # 26 列并集：init_db 版 ∪ ensure_db_columns 版
@@ -115,7 +116,8 @@ SITES_COLUMNS_SQL = """(
     is_mobile           INTEGER DEFAULT 0,
     first_url           TEXT,          -- ★ 补
     second_url          TEXT,          -- ★ 补
-    picker_status       TEXT  -- ★ 新增这一行
+    picker_status       TEXT,  -- ★ 新增这一行
+    created_at          TEXT DEFAULT (datetime('now','localtime'))  -- ★ 入库时间（写入时自动生成）
 )"""
 
 
@@ -177,6 +179,10 @@ def _alter_safe_col_def(col_def):
     d = re.sub(r"\bPRIMARY\s+KEY\b", "", col_def, flags=re.I)
     d = re.sub(r"\bAUTOINCREMENT\b", "", d, flags=re.I)
     d = re.sub(r"\bUNIQUE\b", "", d, flags=re.I)
+    # ALTER TABLE 只接受常量默认值：CURRENT_TIMESTAMP / (expr) 一律剥掉，
+    # 改由写入代码或 AFTER INSERT 触发器补值（sites.created_at 就是这么做的）。
+    d = re.sub(r"\bDEFAULT\s+CURRENT_(?:TIMESTAMP|DATE|TIME)\b", "", d, flags=re.I)
+    d = re.sub(r"\bDEFAULT\s*\(.*\)\s*$", "", d, flags=re.I)
     d = re.sub(r"\s+", " ", d).strip()
     # NOT NULL 无 DEFAULT 时，ALTER 会失败，降级为可空
     if re.search(r"\bNOT\s+NULL\b", d, flags=re.I) and not re.search(r"\bDEFAULT\b", d, flags=re.I):
@@ -304,7 +310,36 @@ def _ensure_sites(conn, cursor):
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_sites_first_url    ON sites(first_url)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_sites_second_url   ON sites(second_url)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_sites_feature_code ON sites(feature_code)")
+
+    _ensure_sites_created_at(conn, cursor)
     conn.commit()
+
+
+def _ensure_sites_created_at(conn, cursor):
+    """保证 sites.created_at 一定有值。
+
+    老库补列时 SQLite 不允许非恒定默认值，所以补出来的列没有默认值：
+      - 历史行统一回填为「执行迁移的时间」；
+      - 新行由 AFTER INSERT 触发器补当前本地时间。
+    这样所有 5 个 INSERT 入口（拾取归档 / 站点抓取 / 导入 / 文心）都不用改代码。
+    """
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    cursor.execute(
+        "UPDATE sites SET created_at = ? WHERE created_at IS NULL OR created_at = ''",
+        (now,)
+    )
+    cursor.execute('''
+                   CREATE TRIGGER IF NOT EXISTS trg_sites_created_at
+                       AFTER INSERT
+                       ON sites
+                       FOR EACH ROW
+                       WHEN NEW.created_at IS NULL OR NEW.created_at = ''
+                   BEGIN
+                       UPDATE sites
+                       SET created_at = datetime('now', 'localtime')
+                       WHERE id = NEW.id;
+                   END
+                   ''')
 
 def _ensure_draft_links(conn, cursor):
     cursor.execute(f"CREATE TABLE IF NOT EXISTS draft_links {DRAFT_LINKS_COLUMNS_SQL}")

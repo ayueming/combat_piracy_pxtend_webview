@@ -17,6 +17,16 @@ CRAWL_PAGING_WAIT_MS_RANGE = (3500, 6000)
 # 页面加载超时时间（毫秒）
 CRAWL_PAGE_TIMEOUT_MS = 15000
 
+# ====== 站点抓取（spider_crawler）加载策略 ======
+# 不再死等 domcontentloaded：广告脚本会把事件拖到几十秒。
+# 先用 commit 拿到响应，再给 DOMContentLoaded 一个较短的等待窗口。
+SPIDER_NAV_TIMEOUT_MS = 20000        # goto(commit) 的超时
+SPIDER_DOM_READY_TIMEOUT_MS = 8000   # 等 DOMContentLoaded 的上限（超时就按当前 DOM 快照）
+SPIDER_SETTLE_MS = 800               # DOM 就绪后再等一点点，让内联脚本把链接补进 DOM
+SPIDER_MAX_ATTEMPTS = 2              # 每个 URL 最多尝试次数（第一次失败自动重试一次）
+# 抓取页只要 HTML 里的 <a>，这些资源类型一律不下载（不要用于预览窗口）
+SPIDER_BLOCK_RESOURCE_TYPES = ("image", "media", "font")
+
 # 百度跳转链接解析超时时间（毫秒）
 CRAWL_REDIRECT_TIMEOUT_MS = 8000
 

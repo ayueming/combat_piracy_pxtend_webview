@@ -24,14 +24,47 @@ def build_picker_js(ctx: dict) -> str:
     return f"""
     (function() {{
         if (window.__webview_picker_injected) return;
-        window.__webview_picker_injected = true;
+        // 宿主在 document.body 就绪后才会调用到这里，所以 UI 可以直接挂
+        var ctx = {ctx_json};
 
-        new QWebChannel(qt.webChannelTransport, function(channel) {{
-            window.pyBridge = channel.objects.pyBridge;
-            initPicker({ctx_json});
-        }});
+        // ★ 先挂面板，再连桥：QWebChannel 的握手可能被页面加载拖到很晚，
+        //   之前把「挂面板」绑在握手回调里，就是面板迟迟不出现的根因。
+        initPicker(ctx);
+
+        // ★ 桥接异步进行：按钮每次点击都会检查 window.pyBridge，晚到也能用
+        connectBridge(0);
+
+        function connectBridge(tries) {{
+            if (window.pyBridge) return;
+            if (!window.QWebChannel || !(window.qt && window.qt.webChannelTransport)) {{
+                if (tries < 100) setTimeout(function () {{ connectBridge(tries + 1); }}, 100);
+                return;
+            }}
+            if (window.__apt_bridge_requested__) return;
+            window.__apt_bridge_requested__ = true;
+            try {{
+                new QWebChannel(window.qt.webChannelTransport, function (channel) {{
+                    window.pyBridge = channel.objects.pyBridge;
+                    console.log('[Picker] 桥接就绪');
+                }});
+            }} catch (e) {{
+                window.__apt_bridge_requested__ = false;
+                if (tries < 100) setTimeout(function () {{ connectBridge(tries + 1); }}, 200);
+                return;
+            }}
+            // 看门狗：3 秒还没拿到 pyBridge，就再发起一次握手（最多 5 次）
+            setTimeout(function () {{
+                if (!window.pyBridge && tries < 5) {{
+                    window.__apt_bridge_requested__ = false;
+                    connectBridge(tries + 1);
+                }}
+            }}, 3000);
+        }}
 
         function initPicker(ctx) {{
+            // 幂等：同一文档只挂一次（防止兜底注入重复建面板）
+            if (window.__webview_picker_injected) return;
+            if (document.getElementById("__apt_picker_host__")) return;
             const host = document.createElement("div");
             host.id = "__apt_picker_host__";
             host.style.cssText = "all: initial; position:fixed; right:20px; bottom:20px; z-index:2147483647; font-family:Microsoft YaHei,Arial,sans-serif;";
@@ -86,11 +119,11 @@ def build_picker_js(ctx: dict) -> str:
 
             const mask = document.createElement("div");
             mask.style.cssText = "all: initial; position:fixed; top:0; left:0; width:100vw; height:100vh; z-index:2147483645; background:transparent; display:none; cursor:crosshair;";
-            document.body.appendChild(mask);
+            parent.appendChild(mask);
 
             const overlay = document.createElement("div");
             overlay.style.cssText = "all: initial; position:fixed; pointer-events:none; border:2px solid #1f6feb; background:rgba(31,111,235,.12); border-radius:3px; display:none; z-index:2147483646; transition:all .08s ease;";
-            document.body.appendChild(overlay);
+            parent.appendChild(overlay);
 
             const selBook = shadow.getElementById("apt-book");
             const selCat = shadow.getElementById("apt-category");
@@ -248,6 +281,37 @@ def build_picker_js(ctx: dict) -> str:
                 const target = btnUAToggle.textContent.includes("桌面") ? "0" : "1";
                 window.pyBridge.switch_ua(target);
             }});
+
+            // ★ 宿主复用窗口时：不重新加载页面，只刷新上下文（书名/分类/批号/UA 文案）
+            window.__apt_refresh_ctx__ = function (next) {{
+                if (!next) return;
+                Object.keys(next).forEach(function (k) {{ ctx[k] = next[k]; }});
+                kwEl.textContent = ctx.keyword || "-";
+
+                if (typeof next.book_name === "string" && !selBook.disabled) {{
+                    selBook.value = next.book_name;
+                    if (selBook.value !== next.book_name) {{
+                        const opt = document.createElement("option");
+                        opt.value = next.book_name; opt.textContent = next.book_name;
+                        selBook.appendChild(opt); selBook.value = next.book_name;
+                    }}
+                }}
+                if (typeof next.category === "string" && !selCat.disabled) {{
+                    selCat.value = next.category;
+                    if (selCat.value !== next.category) {{
+                        const opt = document.createElement("option");
+                        opt.value = next.category; opt.textContent = next.category;
+                        selCat.appendChild(opt); selCat.value = next.category;
+                    }}
+                }}
+                if (next.is_mobile !== undefined) {{
+                    btnUAToggle.textContent = Number(next.is_mobile)
+                        ? "切换到桌面 UA" : "切换到移动 UA";
+                }}
+            }};
+
+            // ★ 挂载完成标记：兜底注入 / 重复调用都靠它幂等
+            window.__webview_picker_injected = true;
         }}
     }})();
     """

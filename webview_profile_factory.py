@@ -1,16 +1,22 @@
 # webview_profile_factory.py
 import os
 
-from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineScript
+from PySide6.QtWebEngineCore import (
+    QWebEngineProfile, QWebEngineScript, QWebEngineUrlRequestInterceptor
+)
 
 from app_paths import get_user_dir
 from db_config import get_current_user
 from app_data.mobile_consts import DESKTOP_UA, MOBILE_UA
+from app_data.preview_resource_rules import (
+    AD_HOST_SUFFIXES, is_ad_host, get_extra_block_file_path
+)
 
 # =========================================================
 # 全局字典保活：防止 Profile 被 GC 提前释放
 # =========================================================
 _GLOBAL_PROFILES = {}
+_GLOBAL_INTERCEPTORS = {}
 
 # ★ 与 mobile_consts._CR_VER 严格一致（实测引擎版本）
 _CHROMIUM_VER = "140.0.0.0"
@@ -137,6 +143,45 @@ def _install_stealth(profile: QWebEngineProfile):
     profile.scripts().insert(script)
 
 
+class PreviewAdInterceptor(QWebEngineUrlRequestInterceptor):
+    """预览专用：只拦第三方广告/统计域名的请求。
+
+    刻意「不按资源类型」拦截：拦 image 会把页面图片元素打空，正文结构退化。
+    这里只按域名清单判断，命中才 block，其余请求一律放行。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.blocked_count = 0
+
+    def interceptRequest(self, info):
+        try:
+            host = info.requestUrl().host() or ""
+            if is_ad_host(host):
+                info.block(True)
+                self.blocked_count += 1
+                if self.blocked_count <= 20:
+                    print(f"🚫 [AdBlock] 已拦截: {host}")
+        except Exception:
+            # 拦截器里绝不能抛异常，否则整个加载链会断
+            pass
+
+
+def _install_ad_interceptor(profile, profile_name):
+    """给预览 profile 挂广告拦截器（每个 profile 只挂一次）。"""
+    if profile_name in _GLOBAL_INTERCEPTORS:
+        return
+    try:
+        interceptor = PreviewAdInterceptor()
+        profile.setUrlRequestInterceptor(interceptor)
+        _GLOBAL_INTERCEPTORS[profile_name] = interceptor
+        extra_path = get_extra_block_file_path()
+        print(f"[AdBlock] 预览广告拦截已启用：内置 {len(AD_HOST_SUFFIXES)} 条"
+              f"，外挂文件（可选）{extra_path or '不可用'}")
+    except Exception as e:
+        print(f"⚠️ [Profile] 广告拦截器挂载失败（不影响预览）: {e}")
+
+
 def create_preview_profile(parent, is_mobile):
     user_id = get_current_user()
     base_dir = get_user_dir(user_id) if user_id else os.path.expanduser("~")
@@ -160,6 +205,8 @@ def create_preview_profile(parent, is_mobile):
 
     # ★ 只在首次创建时挂 stealth 脚本（避免重复插入）
     _install_stealth(profile)
+    # ★ 只拦第三方广告/统计域名，保留首方图片与页面结构
+    _install_ad_interceptor(profile, profile_name)
 
     _GLOBAL_PROFILES[profile_name] = profile
     print(f"[Profile] 已初始化持久化上下文: {profile_name}")

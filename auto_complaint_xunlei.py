@@ -32,17 +32,31 @@ class XunleiComplaintRunner(BaseComplaintRunner):
 
         self.take_screenshot()
 
-        while True:
-            if self.stop_event and self.stop_event.is_set():
-                self.log("✅ 检测到用户主动停止信号，任务结束。")
-                return
+        # ★ 小窗进入红色「挂起」态：让用户一眼看出在等他操作
+        if self.dialog_signal:
             try:
-                if self.page.is_closed():
-                    self.log("✅ 检测到当前标签页已关闭，任务结束。")
+                self.dialog_signal.show_user_handle_required(error_msg)
+            except Exception as e:
+                print(f"[迅雷] 挂起状态提示失败: {e}")
+
+        try:
+            while True:
+                if self.stop_event and self.stop_event.is_set():
+                    self.log("✅ 检测到用户主动停止信号，任务结束。")
                     return
-            except:
-                return
-            time.sleep(2)
+                try:
+                    if self.page.is_closed():
+                        self.log("✅ 检测到当前标签页已关闭，任务结束。")
+                        return
+                except:
+                    return
+                time.sleep(2)
+        finally:
+            if self.dialog_signal:
+                try:
+                    self.dialog_signal.reset_progress()
+                except Exception:
+                    pass
 
     # ==================== ★ 新增：第一步资料检测 ====================
     def _check_info_filled(self) -> bool:

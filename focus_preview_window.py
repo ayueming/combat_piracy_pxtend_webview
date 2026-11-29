@@ -17,6 +17,7 @@ class BaseFocusWindow(QWidget):
         self.main_page = main_page
         self.workbench_widget = workbench_widget
         self.preview_url = preview_url
+        self._preview_url = preview_url   # ★ 复用窗口时 page_search 会就地更新它
         self.is_mobile = resolve_is_mobile(is_mobile, preview_url)
 
         # ★ 显式上下文（不再依赖 ws_server.current_context）
@@ -47,6 +48,12 @@ class BaseFocusWindow(QWidget):
         )
         # ★ 兼容 page_search.py 里对 focus_window.web_view 的直接引用
         self.web_view = self.picker.web_view
+
+        # ★ 来源上下文：专注预览打开的是搜索结果草稿卡片 → 回写 draft_links
+        #   之前这里缺失，导致 focus 模式拾取后来源卡片不会被标记（论坛/站点页都带）
+        self.picker.set_parent_context("draft", self.db_id, self._preview_url)
+        # ★ 专注预览与论坛一致：先落草稿，由右侧卡片让用户确认后再入库
+        self.picker.set_write_policy("confirm")
 
         # ===== 网页缩放：80% =====
         ZOOM_FACTOR = 0.8
@@ -109,14 +116,22 @@ class BaseFocusWindow(QWidget):
             "categories": list(ALL_SUB_PLATFORMS),
         }
 
-    def update_context(self, book_name="", category="", batch_id="", db_id=None):
+    def update_context(self, book_name="", category="", batch_id="", db_id=None,
+                       preview_url=None):
         """供 page_search 在复用已有窗口、切换到另一条卡片时调用。
-        PickerWebView 每次 load 完成会用最新的 _build_ctx() 重新注入 JS，
-        所以这里更新完属性后，下一次 load_url 就会带新 batch_id。"""
+
+        PickerWebView 每次 load 前会用最新的 ctx（含来源上下文）重新注入 JS，
+        所以这里更新完属性后，下一次 load_url 就会带新 batch_id / parent_url。
+        """
         self.book_name = book_name or ""
         self.category = category or "其他"
         self.batch_id = batch_id or ""
         self.db_id = db_id
+        if preview_url:
+            self._preview_url = preview_url
+            self.preview_url = preview_url
+        if getattr(self, "picker", None):
+            self.picker.set_parent_context("draft", self.db_id, self._preview_url)
 
     def set_mobile_mode(self, is_mobile):
         """供 page_search.py 复用已有窗口时切换 UA。"""

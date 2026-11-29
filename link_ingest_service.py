@@ -20,6 +20,9 @@ from datetime import datetime
 
 from db_config import get_conn
 from db_schema import ensure_schema
+from data_signals import (
+    notify_draft_inserted, notify_drafts_changed, notify_sites_changed,
+)
 from feature_extractor import extract_pure_feature
 from url_canonical import canonical_url
 from app_data.crawl_status_consts import (
@@ -158,8 +161,55 @@ def _detect_netdisk(title, body):
     return 1 if any(d in check_text for d in ACTIVE_NETDISK_DOMAINS) else 0
 
 
+PICKER_STATUS_PICKED = "已拾取"
+
+
+def _mark_parent_picked(cursor, parent_kind=None, parent_id=None, parent_url=""):
+    """把「被预览的来源记录」标记为已拾取。
+
+    三种来源共用一份逻辑，宿主只声明 parent_kind / parent_id：
+      - draft：专注预览打开的是搜索结果的草稿卡片
+      - sites：论坛/站点预览打开的是已入库链接
+      - 未声明时：按 parent_url 的特征值回退匹配 sites（兼容老调用方）
+
+    返回实际被标记的行数（0 表示来源已不存在或本来就是已拾取）。
+    """
+    pid = None
+    try:
+        if parent_id not in (None, "", 0):
+            pid = int(parent_id)
+    except (TypeError, ValueError):
+        pid = None
+
+    marked = 0
+    if pid:
+        if parent_kind == "draft":
+            cursor.execute(
+                "UPDATE draft_links SET picker_status = ? WHERE id = ?",
+                (PICKER_STATUS_PICKED, pid)
+            )
+            marked += cursor.rowcount
+        elif parent_kind == "sites":
+            cursor.execute(
+                "UPDATE sites SET picker_status = ? WHERE id = ?",
+                (PICKER_STATUS_PICKED, pid)
+            )
+            marked += cursor.rowcount
+
+    if marked == 0 and parent_url:
+        p_code = extract_pure_feature(parent_url)
+        if p_code:
+            cursor.execute(
+                "UPDATE sites SET picker_status = ? WHERE feature_code = ? AND "
+                "(picker_status IS NULL OR picker_status = '' OR picker_status = '未拾取')",
+                (PICKER_STATUS_PICKED, p_code)
+            )
+            marked += cursor.rowcount
+    return marked
+
+
 def save_picked_link(url, title, ctx, body="", source_site="", parent_url="", parent_title="", is_manual=False,
-                     category=None):
+                     category=None, parent_kind=None, parent_id=None):
     """
     极简入库：只清洗 URL，原样全量存入 draft_links，状态一律 pending。
     不查重、不查白名单、不匹配关键词。
@@ -167,6 +217,11 @@ def save_picked_link(url, title, ctx, body="", source_site="", parent_url="", pa
     ★ PENDING 阶段不写最终分类：target_platform 尚未判断，category 也留空。
       只有 organize_pending_links 判断完成后，才会把 target 赋给 category。
       category 参数仅为兼容旧调用方保留，这里不再使用。
+
+    parent_kind / parent_id：
+      - "draft" → 标记 draft_links.picker_status = '已拾取'（专注预览的来源卡片）
+      - "sites" → 标记 sites.picker_status       = '已拾取'（论坛/站点预览的来源链接）
+      - 都为 None 时退回老逻辑：按 parent_url 的特征值去 sites 里匹配。
     """
     ensure_schema()
 
@@ -209,10 +264,7 @@ def save_picked_link(url, title, ctx, body="", source_site="", parent_url="", pa
     conn = get_conn()
     cursor = conn.cursor()
     try:
-        if parent_url:
-            p_code = extract_pure_feature(parent_url)
-            if p_code:
-                cursor.execute("UPDATE sites SET picker_status = '已拾取' WHERE feature_code = ?", (p_code,))
+        _mark_parent_picked(cursor, parent_kind, parent_id, parent_url)
 
         cursor.execute(
             "INSERT INTO draft_links (first_url, second_url, site_url, name, body_text, source_site, feature_code, "
@@ -228,6 +280,9 @@ def save_picked_link(url, title, ctx, body="", source_site="", parent_url="", pa
         db_id = str(cursor.lastrowid)
     finally:
         conn.close()
+
+    # ★ 写库层统一广播：任何链路（picker / 插件 / 搜索分发 / 导入）插入草稿，UI 都会刷新
+    notify_draft_inserted(db_id)
 
     record = {
         "db_id": db_id, "book_name": book_name, "category": "", "site_url": url,
@@ -316,7 +371,8 @@ def organize_pending_links(is_exact_match=False, work_page=None, batch_id=None,
             # ★ 特征值提前提取
             feature_code_1 = extract_pure_feature(first_url)
 
-            # ===== manual 数据跳过：批内去重 / 白名单 / 黑名单 / 查重 =====
+            # ===== manual 数据跳过：批内去重 / 白名单 / 黑名单 =====
+            #   ★ 明确不跳过「在库验证」：人工拾取同样不允许把已在库的链接重复写进 sites
             if not is_manual:
                 # 批内去重
                 if first_url in processed_first_urls or (feature_code_1 and feature_code_1 in processed_first_features):
@@ -343,17 +399,17 @@ def organize_pending_links(is_exact_match=False, work_page=None, batch_id=None,
                     blacklist_skipped += 1
                     continue
 
-                # 查库去重
-                dup_id_1 = _find_duplicate_by_stage(cursor, first_url, "first", feature_code_1)
-                if dup_id_1:
-                    cursor.execute(
-                        "UPDATE draft_links SET first_url = ?, site_url = ?, feature_code = ?, crawl_status = ?, "
-                        "duplicate_of_id = ?, duplicate_of_table = 'sites' WHERE id = ?",
-                        (first_url, first_url, feature_code_1, CRAWL_STATUS_DUPLICATE, dup_id_1, db_id)
-                    )
-                    conn.commit()
-                    duplicate_count += 1
-                    continue
+            # 查库去重（manual / 非 manual 一律执行）
+            dup_id_1 = _find_duplicate_by_stage(cursor, first_url, "first", feature_code_1)
+            if dup_id_1:
+                cursor.execute(
+                    "UPDATE draft_links SET first_url = ?, site_url = ?, feature_code = ?, crawl_status = ?, "
+                    "duplicate_of_id = ?, duplicate_of_table = 'sites' WHERE id = ?",
+                    (first_url, first_url, feature_code_1, CRAWL_STATUS_DUPLICATE, dup_id_1, db_id)
+                )
+                conn.commit()
+                duplicate_count += 1
+                continue
 
             # ================= 阶段 2 =================
             final_url = first_url
@@ -469,6 +525,9 @@ def organize_pending_links(is_exact_match=False, work_page=None, batch_id=None,
     finally:
         conn.close()
 
+    # ★ 解析会改状态 / 删批内重复 / 标重复，统一通知一次（UI 只按 count 刷新）
+    notify_drafts_changed(total)
+
     return total, success_count, failed_count, unmatched_count, whitelist_skipped, \
         blacklist_skipped, matched_count, unknown_count, duplicate_count
 
@@ -571,6 +630,9 @@ def archive_batch_by_ids(keep_items, drop_ids, blacklist_ids, normalize=True):
             dropped_count = cursor.rowcount
 
         conn.commit()
+        # ★ 归档会同时改 sites 和删 draft_links，两种信号都发
+        notify_sites_changed(inserted_count)
+        notify_drafts_changed(inserted_count + dropped_count + black_count)
         return inserted_count, dropped_count, black_count
     finally:
         conn.close()

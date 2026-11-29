@@ -51,6 +51,21 @@ from ui_components import GreenTabWidget
 class ProcessDialog(QDialog):
     closed_by_user = Signal()
     login_confirmed = Signal()
+    # ★ 内部信号：后台线程只能 emit，由 Qt 排队回 GUI 线程再改控件
+    #   （原来直接在工作线程里操作 QDialog，属于跨线程碰控件，是定时炸弹）
+    _req_login_required = Signal()
+    _req_user_handle = Signal(str)
+    _req_reset = Signal()
+
+    # ★ 进度条两种状态：运行=绿色，挂起（等待人工干预）=红色
+    _BAR_STYLE_RUNNING = """
+        QProgressBar { border: 1px solid #E0E0E0; border-radius: 4px; background: #FFF; }
+        QProgressBar::chunk { background-color: #10B981; border-radius: 3px; }
+    """
+    _BAR_STYLE_SUSPENDED = """
+        QProgressBar { border: 1px solid #FCA5A5; border-radius: 4px; background: #FFF5F5; }
+        QProgressBar::chunk { background-color: #EF4444; border-radius: 3px; }
+    """
 
     def __init__(self, parent=None):
         super().__init__(None)
@@ -109,10 +124,7 @@ class ProcessDialog(QDialog):
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setFixedHeight(8)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setStyleSheet("""
-            QProgressBar { border: 1px solid #E0E0E0; border-radius: 4px; background: #FFF; }
-            QProgressBar::chunk { background-color: #10B981; border-radius: 3px; }
-        """)
+        self.progress_bar.setStyleSheet(self._BAR_STYLE_RUNNING)
         c_layout.addWidget(self.progress_bar)
 
         # ★ 挂起时的已登录按钮
@@ -133,6 +145,9 @@ class ProcessDialog(QDialog):
         c_layout.addWidget(self.tip)
         layout.addWidget(content)
 
+        # ★ 后台线程 → GUI 线程 的状态转发
+        self._connect_ui_signals()
+
     def _tb_press(self, event):
         if event.button() == Qt.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -151,13 +166,61 @@ class ProcessDialog(QDialog):
         self.label.setText(text)
         self.label.setToolTip(text)
 
-    def show_login_required(self):
-        self.update_text("⚠️ 检测到未登录/掉线！\n请在浏览器扫码登录后，点击下方按钮。")
+    # ---------- 状态切换 ----------
+    def _connect_ui_signals(self):
+        """把后台线程的信号接到 GUI 线程的槽（QueuedConnection 自动生效）。"""
+        self._req_login_required.connect(self._apply_login_required)
+        self._req_user_handle.connect(self._apply_user_handle_required)
+        self._req_reset.connect(self._apply_reset_progress)
+
+    def _set_bar_state(self, suspended: bool):
+        """挂起（等人工登录/验证码/补资料）→ 红色；正常运行 → 绿色。"""
+        self.progress_bar.setStyleSheet(
+            self._BAR_STYLE_SUSPENDED if suspended else self._BAR_STYLE_RUNNING
+        )
+        try:
+            self.progress_bar.style().unpolish(self.progress_bar)
+            self.progress_bar.style().polish(self.progress_bar)
+        except Exception:
+            pass
+
+    def _show_manual_button(self, text: str):
+        self.login_btn.setText(text)
         self.login_btn.setVisible(True)
-        self.progress_bar.setRange(0, 0)
+
+    # ---------- 对外 API（可从任意线程调用，内部转发到 GUI 线程） ----------
+    def show_login_required(self):
+        """登录/掉线/验证码挂起：进度条变红 + 等待用户确认后继续。"""
+        self._req_login_required.emit()
+
+    def show_user_handle_required(self, text=""):
+        """其它需要人工接管的挂起（资料不全、扫码、异常现场）。
+
+        与 show_login_required 共用同一个 login_confirmed 信号，
+        因为各平台 runner 都在等 login_event。
+        """
+        self._req_user_handle.emit(text or "")
 
     def reset_progress(self):
+        self._req_reset.emit()
+
+    # ---------- 实际改控件（只在 GUI 线程执行） ----------
+    def _apply_login_required(self):
+        self.update_text("⚠️ 检测到未登录/掉线/需要验证！\n请在浏览器完成登录或验证后，点击下方按钮。")
+        self._show_manual_button("我已登录，继续运行")
         self.progress_bar.setRange(0, 0)
+        self._set_bar_state(True)
+
+    def _apply_user_handle_required(self, text=""):
+        tip = text or "请在浏览器中完成人工处理（补全资料 / 扫码 / 查看报错现场）。"
+        self.update_text(f"⚠️ 需要人工处理，脚本已挂起\n{tip}")
+        self._show_manual_button("已处理完成，继续运行")
+        self.progress_bar.setRange(0, 0)
+        self._set_bar_state(True)
+
+    def _apply_reset_progress(self):
+        self.progress_bar.setRange(0, 0)
+        self._set_bar_state(False)
         self.update_text("正在验证登录并继续执行...")
         self.login_btn.setVisible(False)
 

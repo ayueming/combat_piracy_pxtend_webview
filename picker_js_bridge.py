@@ -7,10 +7,12 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app_data.complaint_platform_consts import PLATFORM_DOMAINS
 
-from link_ingest_service import save_picked_link
-from parser_service import trigger_parse, trigger_organize_single
+from link_ingest_service import save_picked_link, archive_batch_by_ids
+from parser_service import trigger_parse, trigger_organize_single, parser_signals
 from link_resolver import LinkResolver, is_short_url          # ★ 转发自 crawl_consts
 from ws_server import ws_signals                 # ★ 拾取后通知 UI 刷新
+from db_config import get_conn
+from app_data.crawl_status_consts import CRAWL_STATUS_ORGANIZED
 
 
 class PickerJsBridge(QObject):
@@ -23,6 +25,9 @@ class PickerJsBridge(QObject):
         super().__init__(parent)
         self._context_provider = context_provider
         self.resolver = LinkResolver()  # ★ 新增：实例化解析器
+        # ★ 写入策略为 auto 时，等这条草稿解析成功后由 picker 侧直接归档进 sites
+        self._auto_archive_ids = set()
+        parser_signals.parse_single_finished.connect(self._on_parse_single_finished)
 
     def _build_ctx(self, book_name, category):
         base = dict(self._context_provider() or {})
@@ -77,6 +82,7 @@ class PickerJsBridge(QObject):
                 pass
 
             ctx = self._build_ctx(book_name, category)
+            write_policy = str(ctx.get("write_policy") or "confirm").lower()
             record, is_dup, is_new = save_picked_link(
                 url=url,
                 title=title,
@@ -84,13 +90,22 @@ class PickerJsBridge(QObject):
                 body=body,
                 source_site=source_site,
                 parent_url=ctx.get("parent_url", ""),
+                parent_title=ctx.get("parent_title", ""),
                 is_manual=True,
                 category=ctx["category"],
+                parent_kind=ctx.get("parent_kind") or None,
+                parent_id=ctx.get("parent_id"),
             )
 
             if is_new:
                 getattr(self, signal_name).emit(record)
                 ws_signals.new_data_inserted.emit(1)
+
+                if write_policy == "auto":
+                    try:
+                        self._auto_archive_ids.add(int(record["db_id"]))
+                    except (TypeError, ValueError):
+                        pass
 
                 # 非短链直接进流水线；短链/中转链已获用户确认，也只解析这一条。
                 if needs_network_resolve or (auto_route and not is_short_url(url)):
@@ -105,6 +120,40 @@ class PickerJsBridge(QObject):
                 print(f"♻️ [Picker] 重复链接跳过: {url[:60]}")
         except Exception as e:
             print(f"❌ [Picker] 拾取失败: {e}")
+
+    def _on_parse_single_finished(self, success, db_id):
+        """写入策略=auto 的来源：解析成功后立刻归档进 sites（站点抓取模式用）。"""
+        try:
+            db_id = int(db_id)
+        except (TypeError, ValueError):
+            return
+        if db_id not in self._auto_archive_ids:
+            return
+        self._auto_archive_ids.discard(db_id)
+        if not success:
+            return
+
+        conn = None
+        try:
+            conn = get_conn()
+            row = conn.execute(
+                "SELECT crawl_status, category FROM draft_links WHERE id = ?", (db_id,)
+            ).fetchone()
+        except Exception as e:
+            print(f"⚠️ [Picker] 自动归档查询失败: {e}")
+            return
+        finally:
+            if conn is not None:
+                conn.close()
+
+        if not row or row[0] != CRAWL_STATUS_ORGANIZED:
+            return
+        try:
+            archive_batch_by_ids([(db_id, row[1] or "其他")], [], [])
+            ws_signals.new_data_inserted.emit(1)
+            print(f"📚 [Picker] auto 策略：草稿 {db_id} 已直接归档进 sites")
+        except Exception as e:
+            print(f"⚠️ [Picker] 自动归档失败: {e}")
 
     @Slot(str, str, str, str, str)
     def manual_pick(self, url, title, body, book_name, category):

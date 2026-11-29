@@ -66,6 +66,8 @@ class BaseCard(QFrame):
         self.pick_origin = record[13] if len(record) > 13 else ""
         self.has_pan = record[14] if len(record) > 14 else 0
         self.is_mobile = record[17] if len(record) > 17 else 0
+        # ★ 来源是否已被拾取过（focus 模式下回写到 draft_links.picker_status）
+        self.picker_status = record[18] if len(record) > 18 else ""
 
         self.status = get_card_status(record)
         self.is_manual = (self.pick_origin == "手动获取")
@@ -125,6 +127,19 @@ class BaseCard(QFrame):
             lbl_pan.setFixedHeight(22)
             lbl_pan.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             top_row.addWidget(lbl_pan)
+
+        # ★ 来源已被拾取过：给个标签，避免重复打开同一条搜索页
+        if self.picker_status == "已拾取" and not self.is_manual:
+            lbl_picked = QLabel("已拾取过")
+            lbl_picked.setStyleSheet(
+                "background: #F0FDF4; color: #15803D; border: 1px solid #BBF7D0; "
+                "padding: 0px 4px; margin: 0px; "
+                "border-radius: 3px; font-size: 12px; font-weight: bold;"
+            )
+            lbl_picked.setFixedHeight(22)
+            lbl_picked.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            lbl_picked.setToolTip("这条页面已经从中拾取过链接（可在网页里继续拾取）")
+            top_row.addWidget(lbl_picked)
 
         top_row.addStretch()
 

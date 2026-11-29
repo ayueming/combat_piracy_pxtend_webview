@@ -19,12 +19,12 @@ from app_data.crawl_status_consts import (
 _SELECT_FIELDS = ("id, name, body_text, site_url, book_name, category, target_platform, "
                   "fetch_time, source_site, relevance, relevance_hits, "
                   "crawl_status, domain_matched, attr, has_pan, "
-                  "first_url, second_url, is_mobile")
+                  "first_url, second_url, is_mobile, picker_status")
 
 _SELECT_FIELDS_SITES = ("id, name, body_text, site_url, book_name, category, target_platform, "
                         "fetch_time, source_site, relevance, relevance_hits, "
                         "crawl_status, domain_matched, attr, original_title, "
-                        "first_url, second_url, is_mobile")
+                        "first_url, second_url, is_mobile, picker_status")
 
 def find_latest_draft_batch():
     """兼容旧接口：现在全局工作台已不需要查最新批次了，直接返回 'ALL'"""

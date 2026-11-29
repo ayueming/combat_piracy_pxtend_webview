@@ -35,11 +35,11 @@ from login_window import LoginWindow
 from login_auto import try_auto_login, clear_session
 
 from app_state import app_state
-from spider_forum_webview import SpiderForumWebView
+from spider_preview import SpiderPreviewPane
 from picker_web_view import PickerWebView
 
 
-VERSION = "V3.8.4"
+VERSION = "V3.8.5"
 
 
 # ==========================================
@@ -217,6 +217,11 @@ class MainApp(FluentWindow):
         ws_signals.new_data_inserted.connect(self.on_new_data)
         ws_signals.batch_finished.connect(self._on_batch_finished)
 
+        # ★ 在库验证 toast：manual 拾取命中「已在库」时不再静默跳过
+        from parser_service import parser_signals
+        parser_signals.duplicate_single.connect(self._on_duplicate_single)
+        parser_signals.duplicate_batch.connect(self._on_duplicate_batch)
+
         # ===== 4. 监听页面切换，触发数据刷新 =====
         self.stackedWidget.currentChanged.connect(self.change_page)
 
@@ -347,6 +352,23 @@ class MainApp(FluentWindow):
         elif name == "profilePage":
             self.profile_page.refresh_profile()
 
+    def _on_duplicate_single(self, url, existing_id):
+        """单条 manual 拾取被判「已在库」：弹 toast，而不是静默跳过。"""
+        try:
+            from search_result_panel import ToastLabel
+            extra = f"（已存在 id={existing_id}）" if existing_id else ""
+            ToastLabel(self, f"⚠️ 该链接已在库，已标记为重复{extra}", "#F59E0B")
+        except Exception as e:
+            print(f"[UI] 重复链接 toast 失败: {e}")
+
+    def _on_duplicate_batch(self, count):
+        """批量解析里被判「已在库」的条数汇总提示。"""
+        try:
+            from search_result_panel import ToastLabel
+            ToastLabel(self, f"⚠️ 本次拾取有 {int(count)} 条已在库，已标记为重复", "#F59E0B")
+        except Exception as e:
+            print(f"[UI] 批量重复 toast 失败: {e}")
+
     def on_new_data(self, count):
         """后台洗完数据后，自动刷新你的检索页"""
         print(f"UI收到通知：后台新增 {count} 条数据，正在刷新界面...")
@@ -362,13 +384,13 @@ class MainApp(FluentWindow):
 
         # 逐个释放，单个失败不影响其他
         try:
-            for w in self.findChildren(SpiderForumWebView):
+            for w in self.findChildren(SpiderPreviewPane):
                 try:
                     w.release_lock()
                 except Exception as e:
-                    print(f"[退出] SpiderForumWebView.release_lock 失败: {e}")
+                    print(f"[退出] SpiderPreviewPane.release_lock 失败: {e}")
         except Exception as e:
-            print(f"[退出] 遍历 SpiderForumWebView 失败: {e}")
+            print(f"[退出] 遍历 SpiderPreviewPane 失败: {e}")
 
         try:
             for w in self.findChildren(PickerWebView):

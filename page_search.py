@@ -146,7 +146,6 @@ class SearchConsolePage(QWidget):
 
         # ★ 复用已有窗口时，先更新上下文，再 load
         if getattr(self, 'focus_window', None) and self.focus_window.isVisible():
-            from PySide6.QtCore import QUrl
             self.focus_window.setWindowTitle(f"专注预览: {book_name or '未知作品'}")
             self.focus_window._preview_url = raw_url
 
@@ -154,12 +153,15 @@ class SearchConsolePage(QWidget):
                 self.focus_window.update_context(
                     book_name=book_name, category=category,
                     batch_id=batch_id, db_id=db_id,
+                    preview_url=raw_url,   # ★ 复用窗口时来源链接也要跟着换
                 )
 
             cur = int(bool(getattr(self.focus_window, "is_mobile", 0)))
             if int(bool(is_mobile)) != cur:
                 self.focus_window.set_mobile_mode(is_mobile)
-            self.focus_window.web_view.load(QUrl(raw_url))
+            # ★ 走 picker.load_url：它会用最新 ctx 重新生成提前注入脚本
+            #   （直接 web_view.load 会沿用上一页的 batch_id / parent_url）
+            self.focus_window.picker.load_url(raw_url)
             return
 
         # 全新窗口

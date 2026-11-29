@@ -1,8 +1,8 @@
 # page_spider.py
 """待抓取页面 —— Tab 容器。
 
-参考 page_base_info.py 的写法，把两个子页拼在一个 GreenTabWidget 里：
-  - 站点抓取（SpiderSitePage）：MODULE_SEARCH 分类，即原来的 page_spider_site
+两个子页现在共用 spider_base.SpiderBasePage 骨架：
+  - 站点抓取（SpiderSitePage）：MODULE_SEARCH 分类
   - 论坛/网盘（SpiderForumPage）：MODULE_FORUM + MODULE_PANSITE 分类
 """
 from PySide6.QtWidgets import QWidget, QVBoxLayout
@@ -31,33 +31,33 @@ class SpiderPage(QWidget):
         self.tabs.addTab(self.site_page, "盗文网站")
         self.tabs.addTab(self.forum_page, "论坛帖子/智能体等")
 
-        # ★ 新增：内部 tab 切换时释放离开 tab 的 picker
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         layout.addWidget(self.tabs)
 
     def _on_tab_changed(self, index: int):
-        """抓取管理页内部 tab 切换：释放刚才那个 tab 的 picker 锁。
-        site 的 picker 是独立模态窗口，无需处理；只需管 forum。
-        切到 site → 释放 forum；切回 forum → 无事可做（site 已自清）。
-        """
-        w = self.tabs.widget(index)
-        if w is not self.forum_page:
-            # 当前不是 forum tab → 释放 forum 的 picker
+        """内部 tab 切换：释放「非当前」页的 picker，当前页保持不动。"""
+        current = self.tabs.widget(index)
+        for page in (self.site_page, self.forum_page):
+            if page is current:
+                continue
             try:
-                self.forum_page.release_preview_lock()
+                page.release_preview_lock()
             except Exception as e:
-                print(f"[SpiderPage] 切 tab 释放 forum 预览锁失败: {e}")
+                print(f"[SpiderPage] 切 tab 释放预览锁失败: {e}")
 
     def refresh_data(self):
-        if hasattr(self.site_page, "refresh_data"):
-            self.site_page.refresh_data()
-        if hasattr(self.forum_page, "refresh_data"):
-            self.forum_page.refresh_data()
+        for page in (self.site_page, self.forum_page):
+            if hasattr(page, "refresh_data"):
+                page.refresh_data()
 
     def refresh_table(self):
         self.refresh_data()
 
     def release_preview_lock(self):
-        if hasattr(self, "forum_page"):
-            self.forum_page.release_preview_lock()
+        """离开整个抓取页：两页的预览都要释放。"""
+        for page in (self.site_page, self.forum_page):
+            try:
+                page.release_preview_lock()
+            except Exception as e:
+                print(f"[SpiderPage] 释放预览锁失败: {e}")

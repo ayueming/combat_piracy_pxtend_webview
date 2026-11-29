@@ -8,6 +8,7 @@
 """
 import re
 from urllib.parse import quote
+import json
 from PySide6.QtCore import QUrl, QFile, QIODevice, Signal, Qt, QSize
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QProgressBar, QHBoxLayout,
@@ -73,6 +74,57 @@ POPUP_GUARD_JS = r"""
 """
 
 
+_QWEBCHANNEL_JS_CACHE = None
+
+
+def _get_qwebchannel_js() -> str:
+    """读取并缓存 QWebChannel 客户端脚本（提前注入时内联进文档）。"""
+    global _QWEBCHANNEL_JS_CACHE
+    if _QWEBCHANNEL_JS_CACHE is None:
+        f = QFile(":/qtwebchannel/qwebchannel.js")
+        if f.open(QIODevice.ReadOnly):
+            _QWEBCHANNEL_JS_CACHE = bytes(f.readAll()).decode("utf-8")
+            f.close()
+        else:
+            _QWEBCHANNEL_JS_CACHE = ""
+    return _QWEBCHANNEL_JS_CACHE
+
+
+def _build_early_picker_source(ctx: dict) -> str:
+    """DocumentCreation 阶段执行：环境就绪（webChannel + body）即挂载面板。"""
+    qwc = _get_qwebchannel_js()
+    picker_js = build_picker_js(ctx)
+    boot = """
+(function () {
+    var tries = 0;
+    function ready() {
+        // ★ 只等 body：面板不再依赖 QWebChannel 握手，桥接由面板自己异步重试
+        return !!document.body && !!window.__apt_mount_picker__;
+    }
+    function boot() {
+        if (window.__webview_picker_injected) return;
+        if (!ready()) {
+            // 最多等 10 秒（200 × 50ms），超时交给 loadFinished 兜底
+            if (tries++ < 200) { setTimeout(boot, 50); }
+            return;
+        }
+        try {
+            window.__apt_mount_picker__();
+        } catch (e) {
+            console.warn('[Picker] 提前注入异常，等待 loadFinished 兜底', e);
+        }
+    }
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+    boot();
+})();
+"""
+    return "\n".join([
+        qwc,
+        "window.__apt_mount_picker__ = function () {" + picker_js + "};",
+        boot,
+    ])
+
+
 class SafeWebPage(QWebEnginePage):
     def createWindow(self, _type):
         print("🛡️ [WebEngine] 兜底拦截一个新的弹窗请求（已被页面层守卫覆盖）")
@@ -113,6 +165,12 @@ class PickerWebView(QWidget):
         # ★ 清理阶段（about:blank）屏蔽进度条，防止闪一下
         self._suppress_loading = False
 
+        # ★ 来源上下文：宿主只声明「我预览的是哪条记录」，回写由 picker 统一处理
+        #   parent_kind: "draft"（搜索草稿卡片）/ "sites"（已入库链接）
+        self._parent_context = {}
+        # ★ 写入策略：confirm=只写草稿等用户确认；auto=解析成功后直接归档进 sites
+        self._write_policy = "confirm"
+
         # ★ 内部抢锁
         if lock_mode and app_state.check_and_lock(lock_mode):
             self._locked = True
@@ -143,7 +201,9 @@ class PickerWebView(QWidget):
         layout.addWidget(self.web_view)
 
         self.channel = QWebChannel(self)
-        self.bridge = PickerJsBridge(self._context_provider, self)
+        # ★ 关键：桥也走 _build_picker_ctx，这样 set_parent_context / write_policy
+        #   才能真正作用到保存链路（否则只影响 JS 面板，保存时拿不到 parent_*）
+        self.bridge = PickerJsBridge(self._build_picker_ctx, self)
         self.channel.registerObject("pyBridge", self.bridge)
         self.web_view.page().setWebChannel(self.channel)
         self._install_popup_guard()
@@ -306,6 +366,51 @@ class PickerWebView(QWidget):
             app_state.set_mode("idle")
             self._locked = False
 
+    # ---------- 对外：上下文 / 写入策略 ----------
+    def set_parent_context(self, parent_kind=None, parent_id=None,
+                           parent_url="", parent_title=""):
+        """声明当前预览的来源记录，拾取时自动回写它的「已拾取」状态。
+
+        parent_kind: "draft" → 更新 draft_links.picker_status
+                     "sites" → 更新 sites.picker_status
+        """
+        self._parent_context = {
+            "parent_kind": parent_kind or "",
+            "parent_id": parent_id,
+            "parent_url": (parent_url or "").strip(),
+            "parent_title": (parent_title or "").strip(),
+        }
+        # ★ 明确写进 ctx：page_search 复用窗口时直接改 web_view.load，也要带上最新来源
+        self._push_ctx_to_page()
+
+    def set_write_policy(self, policy):
+        """confirm=只写草稿等用户确认（focus / 论坛）；auto=解析成功直接归档（站点抓取）。"""
+        self._write_policy = "auto" if str(policy).lower() == "auto" else "confirm"
+
+    def _build_picker_ctx(self):
+        ctx = dict(self._context_provider() or {})
+        # 宿主既可以在 context_provider 里直接给 parent_*，也可以用 set_parent_context 覆盖
+        for k, v in (self._parent_context or {}).items():
+            if v not in (None, ""):
+                ctx[k] = v
+        ctx["allow_change_book"] = self._allow_change_book
+        ctx["allow_change_category"] = self._allow_change_category
+        ctx["is_mobile"] = self._is_mobile
+        ctx["write_policy"] = self._write_policy
+        return ctx
+
+    def _push_ctx_to_page(self):
+        """窗口已加载过时，直接把最新上下文推给已注入的面板（避免重复 load）。"""
+        try:
+            payload = json.dumps(self._build_picker_ctx(), ensure_ascii=False)
+            self.web_view.page().runJavaScript(
+                "if (window.__webview_picker_injected && window.__apt_refresh_ctx__) {"
+                f"  window.__apt_refresh_ctx__({payload});"
+                "}"
+            )
+        except Exception as e:
+            print(f"[Picker] 刷新上下文失败（忽略）: {e}")
+
     # ---------- 对外：操作 ----------
     def load_url(self, url: str):
         url = (url or "").strip()
@@ -318,6 +423,9 @@ class PickerWebView(QWidget):
         if not qurl.isValid() or qurl.isEmpty():
             print(f"❌ [Picker] 无效的 URL，拒绝加载: {url}")
             return
+
+        # ★ 提前注入：文档一创建就带上面板，不等图片/广告加载完
+        self._install_early_picker_script()
 
         print(f"🌐 [Picker] 正在加载: {qurl.toString()}")
         self.web_view.load(qurl)
@@ -364,6 +472,36 @@ class PickerWebView(QWidget):
         script.setSourceCode(POPUP_GUARD_JS)
         self.page.scripts().insert(script)
 
+    def _install_early_picker_script(self):
+        """★ 提前注入：文档创建阶段就装好面板挂载器。
+
+        盗文站的小广告/统计脚本经常把 load 拖到几十秒，原来的 loadFinished
+        注入要等「整页加载完」面板才出现。这里改为：
+          - DocumentCreation 注入 qwebchannel + 面板代码；
+          - 脚本自己轮询等待 qt.webChannelTransport 与 document.body；
+          - body 一就绪（DOMContentLoaded 前后）立即挂载，不等图片/广告。
+        """
+        try:
+            ctx = self._build_picker_ctx()
+            source = _build_early_picker_source(ctx)
+            collection = self.page.scripts()
+            old = None
+            try:
+                old = collection.find("picker_early")
+            except Exception:
+                old = None
+            if old is not None:
+                collection.remove(old)
+            script = QWebEngineScript()
+            script.setName("picker_early")
+            script.setInjectionPoint(QWebEngineScript.DocumentCreation)
+            script.setWorldId(QWebEngineScript.MainWorld)
+            script.setRunsOnSubFrames(False)   # 只挂主框架，避免 iframe 里重复出面板
+            script.setSourceCode(source)
+            collection.insert(script)
+        except Exception as e:
+            print(f"⚠️ [Picker] 提前注入失败（回退 loadFinished 注入）: {e}")
+
     def _setup_profile(self):
         self.profile = create_preview_profile(self.web_view, self._is_mobile)
         # ★ 直接把原来的 QWebEnginePage 替换为 SafeWebPage，并传入 profile
@@ -384,20 +522,14 @@ class PickerWebView(QWidget):
 
         if not ok:
             return
-        f = QFile(":/qtwebchannel/qwebchannel.js")
-        if not f.open(QIODevice.ReadOnly):
+        # ★ 兜底注入：DocumentCreation 脚本若因环境未就绪没挂上，这里再补一次。
+        #   build_picker_js 内部有 __webview_picker_injected 幂等保护，重复调用无副作用。
+        js_channel = _get_qwebchannel_js()
+        if not js_channel:
             print("❌ [Picker] 无法加载 qwebchannel.js")
             return
-        js_channel = bytes(f.readAll()).decode("utf-8")
-        f.close()
         self.web_view.page().runJavaScript(js_channel)
-
-        ctx = dict(self._context_provider() or {})
-        ctx["allow_change_book"] = self._allow_change_book
-        ctx["allow_change_category"] = self._allow_change_category
-        ctx["is_mobile"] = self._is_mobile
-
-        self.web_view.page().runJavaScript(build_picker_js(ctx))
+        self.web_view.page().runJavaScript(build_picker_js(self._build_picker_ctx()))
 
     def closeEvent(self, e):
         self.release_lock()
@@ -413,6 +545,14 @@ class PickerWebView(QWidget):
                 self.channel.deregisterObject(self.bridge)
 
             if hasattr(self, "web_view") and self.web_view:
+                # ★ 先摘掉提前注入脚本：否则切到 about:blank 时会在空白页上再挂一次面板
+                try:
+                    collection = self.web_view.page().scripts()
+                    old = collection.find("picker_early")
+                    if old is not None:
+                        collection.remove(old)
+                except Exception:
+                    pass
                 self.web_view.stop()
                 self.web_view.setUrl(QUrl("about:blank"))
                 # ★ 绝对不要在这里写 self.web_view.deleteLater()
